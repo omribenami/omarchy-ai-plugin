@@ -13,6 +13,7 @@ Panel {
 
   // resolve-settings.sh finds omarchy-ai-settings at runtime. Marketplace
   // install does not rewrite a path into this file.
+  property var composioServices: []
   property bool helperChecked: false
   property bool assistantMissing: false
   readonly property bool settingsReady: helperChecked && !assistantMissing
@@ -126,6 +127,24 @@ Panel {
     Qt.callLater(root._processQueue)
   }
 
+  function _finishSettingsOutput(rawText) {
+    if (settingsProc._settled || settingsProc._cb === null) return
+    var framed = root._framed(rawText)
+    var result = null
+    if (!framed.ok) {
+      result = { error: framed.error || "Settings helper failed" }
+    } else if (framed.body.length > root.settingsMaxBytes) {
+      result = { error: "Settings helper output exceeded " + root.settingsMaxBytes + " bytes" }
+    } else {
+      try {
+        result = framed.body.trim() ? JSON.parse(framed.body) : { error: "Settings helper returned no response" }
+      } catch (e) {
+        result = { error: "settings helper returned invalid output" }
+      }
+    }
+    root._finishProcess(result)
+  }
+
   Process {
     id: settingsProc
     stdinEnabled: true
@@ -139,36 +158,30 @@ Panel {
     property var _stdinText: null
     property bool _settled: false
     stdout: StdioCollector {
+      id: settingsStdout
       waitForEnd: true
-      onStreamFinished: {
-        if (settingsProc._settled) return
-        var framed = root._framed(text)
-        var result = null
-        if (!framed.ok) {
-          result = { error: framed.error || "Settings helper failed" }
-        } else if (framed.body.length > root.settingsMaxBytes) {
-          result = { error: "Settings helper output exceeded " + root.settingsMaxBytes + " bytes" }
-        } else {
-          try {
-            result = framed.body.trim() ? JSON.parse(framed.body) : { error: "Settings helper returned no response" }
-          } catch (e) {
-            result = { error: "settings helper returned invalid output" }
-          }
-        }
-        if (settingsProc._cb !== null) root._finishProcess(result)
-      }
+      onStreamFinished: root._finishSettingsOutput(text)
     }
   }
 
   Timer {
     id: settingsExitTimer
-    interval: 250
+    // Process.running can turn false before StdioCollector delivers its
+    // buffered stream.  A full settings snapshot is ~10 KB; 250 ms caused
+    // successful key saves to be reported as missing responses on real
+    // shells.  Keep this only as a delayed fail-safe behind the collector.
+    interval: 2000
     repeat: false
     onTriggered: {
       // A timeout may already have settled the callback while the process
       // was still exiting. Still drain the queue once `running` is false.
-      if (!settingsProc._settled && settingsProc._cb !== null)
-        root._finishProcess({ error: "Settings helper exited without a response" })
+      if (!settingsProc._settled && settingsProc._cb !== null) {
+        if (settingsStdout.text && settingsStdout.text.length > 0)
+          root._finishSettingsOutput(settingsStdout.text)
+        // Some Quickshell builds deliver StdioCollector.onStreamFinished
+        // well after Process.running becomes false.  An empty buffer here
+        // is not an error; the collector or the overall deadline settles it.
+      }
       else root._processQueue()
     }
   }
@@ -259,9 +272,10 @@ Panel {
         root.snapshot = result
         root.dirty = true
         root.statusTone = "ok"
-        root.statusMessage = "Gateway key saved — restart to apply"
+        root.statusMessage = "Gateway key saved — restarting assistant…"
         gatewayKeyField.text = ""
         root.gatewayKeyEditing = false
+        root.doRestart()
       } else {
         root.statusTone = "error"
         root.statusMessage = "No response from settings helper"
@@ -523,10 +537,11 @@ Panel {
       if (result && result.restarted) {
         root.dirty = false
         root.statusTone = "ok"
-        root.statusMessage = "Daemon restarted"
+        root.statusMessage = "Restart requested — Omachy is starting"
+        root.fetchSnapshot()
       } else {
         root.statusTone = "error"
-        root.statusMessage = (result && result.reason) || "Restart failed"
+        root.statusMessage = "Changes are saved, but could not be applied: " + ((result && (result.reason || result.error)) || "restart failed")
       }
     })
   }
@@ -711,9 +726,19 @@ Panel {
         Text {
           visible: root.settingsReady
           width: parent.width; wrapMode: Text.WordWrap
-          text: (root.snapshot.assistant && root.snapshot.assistant.error_detail) || (root.dirty ? "Changes saved · apply below to use them" : "Running provider: " + ((root.snapshot.assistant && root.snapshot.assistant.provider) || "offline"))
+          text: (root.snapshot.assistant && root.snapshot.assistant.error_detail) || (root.dirty ? "Changes saved · restart required" : "Running provider: " + ((root.snapshot.assistant && root.snapshot.assistant.provider) || "offline"))
           color: root.snapshot.assistant && root.snapshot.assistant.error_detail ? Color.urgent : Color.muted
           font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption
+        }
+        Button {
+          visible: root.settingsReady
+          width: parent.width
+          text: root.restarting ? "Restarting assistant…" : root.dirty ? "Apply changes now" : root.assistantState === "offline" ? "Start assistant" : "No changes to apply"
+          iconText: root.dirty || root.assistantState === "offline" ? "󰜉" : "󰄬"; bordered: true; selected: root.dirty || root.assistantState === "offline"; focusable: true
+          foreground: root.fg; accent: Color.accent; fontFamily: root.bar.fontFamily
+          enabled: !root.restarting && (root.dirty || root.assistantState === "offline")
+          opacity: enabled ? 1 : 0.62
+          onClicked: root.doRestart()
         }
         Column {
           visible: root.settingsReady
@@ -726,7 +751,7 @@ Panel {
             width: parent.width; spacing: Style.space(8)
             TextField { id: gatewayKeyField; visible: !root.gatewayKey.set || root.gatewayKeyEditing; width: parent.width - saveGatewayButton.width - pasteGatewayButton.width - Style.space(16); password: true; placeholderText: "Vercel AI Gateway key"; foreground: root.fg; font.family: root.bar.fontFamily; onAccepted: root.saveGatewayKey(text) }
             Button { id: pasteGatewayButton; text: "Paste"; bordered: true; foreground: root.fg; fontFamily: root.bar.fontFamily; onClicked: root.pasteApiKey(gatewayKeyField) }
-            Button { id: saveGatewayButton; text: root.gatewayKey.set && !root.gatewayKeyEditing ? "Edit key" : "Save key"; bordered: true; foreground: root.fg; fontFamily: root.bar.fontFamily; onClicked: { if (root.gatewayKey.set && !root.gatewayKeyEditing) root.gatewayKeyEditing = true; else root.saveGatewayKey(gatewayKeyField.text) } }
+            Button { id: saveGatewayButton; text: root.gatewayKey.set && !root.gatewayKeyEditing ? "Replace key" : "Save & restart"; bordered: true; selected: root.gatewayKeyEditing || !root.gatewayKey.set; accent: Color.accent; foreground: root.fg; fontFamily: root.bar.fontFamily; onClicked: { if (root.gatewayKey.set && !root.gatewayKeyEditing) root.gatewayKeyEditing = true; else root.saveGatewayKey(gatewayKeyField.text) } }
           }
           Text { visible: !root.omarchySelected; width: parent.width; wrapMode: Text.WordWrap; text: root.geminiSelected ? (root.selectedKey.set ? "Google AI Studio key saved. Gemini Live and its older backup models connect to Google directly." : "Enter your Google AI Studio key for Gemini Live. Without it, conversations run on the OpenAI backup voice through the Gateway key.") : (root.selectedKey.set ? "OpenAI key saved for OpenAI Live." : "Enter your OpenAI key for OpenAI Live."); color: root.selectedKey.set ? Color.muted : Color.urgent; font.family: root.bar.fontFamily; font.pixelSize: Style.font.bodySmall }
           Row {
@@ -852,16 +877,82 @@ Panel {
           width: parent.width
           spacing: Style.space(10)
 
-          PanelSectionHeader { text: "MYAPI"; foreground: root.fg; fontFamily: root.bar.fontFamily }
-
-          Toggle {
-            id: myapiToggle
-            width: parent.width
-            label: "Enable MyApi"
-            description: "Show the MyApi dashboard in the bar and allow connected services."
-            foreground: root.fg
-            checked: root.fields.myapi_enabled !== undefined ? !!root.fields.myapi_enabled : false
-            onClicked: root.setField("myapi_enabled", myapiToggle.checked ? "false" : "true", "MyApi " + (myapiToggle.checked ? "disabled" : "enabled — look for its icon in the bar"))
+          PanelSectionHeader { text: "COMPOSIO SERVICES"; foreground: root.fg; fontFamily: root.bar.fontFamily }
+          Text {
+            width: parent.width; wrapMode: Text.WordWrap; color: root.dim
+            text: root.snapshot.composio && root.snapshot.composio.pending ? "Waiting for browser sign-in…"
+              : root.snapshot.composio && root.snapshot.composio.error ? root.snapshot.composio.error
+              : root.snapshot.composio && root.snapshot.composio.connected
+              ? "Project connected. Connect a service below; Jev handles its API requests."
+              : "Connect your own Composio project, then authorize Gmail, Notion, or any supported service."
+          }
+          Button {
+            text: "Open Composio"; foreground: root.fg; fontFamily: root.bar.fontFamily
+            onClicked: Qt.openUrlExternally("https://dashboard.composio.dev/")
+          }
+          Row {
+            spacing: Style.space(8)
+            Button {
+              text: "Sign in with Composio"; foreground: root.fg; bordered: true; fontFamily: root.bar.fontFamily
+              onClicked: {
+                root._enqueue(["connect-composio"], function(result) {
+                  if (result.error) root.statusMessage = result.error
+                  else { Qt.openUrlExternally(result.url); root.fetchSnapshot(); root.statusMessage = "Finish signing in in the browser" }
+                })
+              }
+            }
+            Button {
+              text: "Set up on phone"; foreground: root.fg; fontFamily: root.bar.fontFamily
+              onClicked: root._enqueue(["composio-setup-link"], function(result) {
+                if (result.error) root.statusMessage = result.error
+                else if (result.phone_deliveries > 0) root.statusMessage = "Setup link sent through Flux"
+                else { Qt.openUrlExternally(result.url); root.statusMessage = "No phone received the link. Finish signing in in this browser." }
+              })
+            }
+          }
+          TextField {
+            id: composioService; width: parent.width; placeholderText: "Find a service: Gmail, Notion, Calendar…"
+            foreground: root.fg; font.family: root.bar.fontFamily
+          }
+          Button {
+            text: "Find services"; foreground: root.fg; fontFamily: root.bar.fontFamily
+            onClicked: root._enqueue(["composio-services", composioService.text.trim()], function(result) {
+              if (result.error) root.statusMessage = result.error
+              else root.composioServices = result.services || []
+            })
+          }
+          Repeater {
+            model: root.composioServices
+            delegate: Button {
+              required property var modelData
+              text: modelData.name + (modelData.is_no_auth ? " · ready" : modelData.connected ? " · connected" : " · connect")
+              foreground: root.fg; fontFamily: root.bar.fontFamily
+              onClicked: root._enqueue(["connect-composio-service", modelData.slug], function(result) {
+                if (result.error) root.statusMessage = result.error
+                else if (result.url) {
+                  Qt.openUrlExternally(result.url)
+                  root.statusMessage = "Authorize in the browser, then refresh services to check the connection"
+                }
+                else if (result.connected) root.statusMessage = modelData.name + " is ready to use"
+              })
+            }
+          }
+          Row {
+            spacing: Style.space(8)
+            Button {
+              text: "Refresh connected services"; foreground: root.fg; fontFamily: root.bar.fontFamily
+              onClicked: root._enqueue(["composio-services"], function(result) {
+                if (result.error) root.statusMessage = result.error
+                else root.composioServices = result.services || []
+              })
+            }
+            Button {
+              text: "Disconnect project"; foreground: root.dim; fontFamily: root.bar.fontFamily
+              onClicked: root._enqueue(["disconnect-composio"], function(result) {
+                if (result.error) root.statusMessage = result.error
+                else { root.snapshot = result; root.composioServices = []; root.statusMessage = "Project disconnected locally. Revoke service access in Composio if needed." }
+              })
+            }
           }
         }
         PanelSeparator { foreground: root.fg; visible: root.section === "connections" }
@@ -1194,11 +1285,11 @@ Panel {
 
                 Toggle {
                   width: parent.width
-                  label: "MyApi owner"
-                  description: "Only one person owns the MyApi account."
+                  label: "Services owner"
+                  description: "Only one person owns the connected services (Composio)."
                   foreground: root.fg
                   checked: !!personCard.modelData.owner
-                  onClicked: root.identityCommand(["identity-owner", personCard.modelData.owner ? "none" : personCard.modelData.key], personCard.modelData.owner ? "No MyApi owner" : personCard.modelData.name + " owns MyApi")
+                  onClicked: root.identityCommand(["identity-owner", personCard.modelData.owner ? "none" : personCard.modelData.key], personCard.modelData.owner ? "No services owner" : personCard.modelData.name + " owns the services")
                 }
 
                 Button {
@@ -1454,17 +1545,6 @@ Panel {
               color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.72); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption
             }
           }
-        }
-        Button {
-          visible: root.settingsReady && (root.dirty || root.assistantState === "offline")
-          width: parent.width; text: root.restarting ? "Restarting…" : root.dirty ? "Apply saved changes" : "Start assistant"
-          bordered: true; focusable: true; foreground: root.fg; fontFamily: root.bar.fontFamily
-          // Applying a saved preference must remain clickable while the
-          // daemon is running.  The restart helper still reports a busy
-          // conversation rather than silently doing nothing, and the panel
-          // keeps the dirty state until a restart actually succeeds.
-          enabled: !root.restarting
-          onClicked: root.doRestart()
         }
       }
     }
